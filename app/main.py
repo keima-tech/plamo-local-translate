@@ -10,7 +10,8 @@ from urllib.parse import quote
 import httpx
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
-from pydantic import BaseModel
+from typing import Literal
+from pydantic import BaseModel, ConfigDict, Field, field_validator, PrivateAttr
 
 import doctrans
 
@@ -319,6 +320,136 @@ def split_chunks(text: str) -> list[str]:
     return chunks or [text]
 
 
+# ---------- PFML3 prompt ----------
+class PFMLPromptError(Exception):
+    pass
+
+class PFMLSourceContainsPFMLTokenError(PFMLPromptError):
+    def __init__(self):
+        super().__init__("Source text contains reserved PFML token '<|plamo:'.")
+
+class PFMLGlossaryItem(BaseModel):
+    src: str = Field(..., description="Source term")
+    dst: str = Field(..., description="Translated term")
+
+    def to_pfml3(self) -> str:
+        return "".join([
+            "<|plamo:index|>", self.src, "<|plamo:item|>", self.dst
+        ])
+
+
+class PFMLTranslationPair(BaseModel):
+    source: str = Field(..., description="Original text")
+    translation: str = Field(..., description="Translated text")
+
+    def to_pfml3(self, target_lang: str, source_lang: str | None = None) -> str:
+        arr = ["<|plamo:tag|>input"]
+        if source_lang is not None:
+            arr.append("".join(["<|plamo:key|>lang<|plamo:val|>", source_lang]))
+        arr.extend([
+            "<|plamo:msg|>",
+            self.source,
+            "<|plamo:tag|>output<|plamo:key|>lang<|plamo:val|>",
+            target_lang,
+            "<|plamo:msg|>",
+            self.translation,
+        ])
+        return "".join(arr)
+
+class PFMLTranslationPrompt(BaseModel):
+    model_config = ConfigDict(revalidate_instances="always")
+
+    target_lang: str
+    source_lang: str | None = None
+    form: Literal["polite", "plain"] | None = None
+
+    glossary: list[PFMLGlossaryItem] = Field(default_factory=list)
+
+    history: list[PFMLTranslationPair] = Field(default_factory=list)
+
+    source_text: str
+
+    @field_validator(
+        "target_lang",
+        "source_lang",
+        mode="before",
+    )
+    @classmethod
+    def empty_to_none(cls, value):
+        if value == "":
+            return None
+        return value
+
+    # TODO: バリデータ関数を共通化
+    @field_validator("source_text")
+    @classmethod
+    def validate_source_text(cls, value):
+        if "<|plamo:" in value:
+            raise PFMLSourceContainsPFMLTokenError()
+        return value
+
+    @field_validator("glossary")
+    @classmethod
+    def validate_glossary(cls, glossary):
+        for entry in glossary:
+            if "<|plamo:" in entry.src:
+                raise ValueError("Glossary source contains reserved PFML token.")
+            if "<|plamo:" in entry.dst:
+                raise ValueError("Glossary destination contains reserved PFML token.")
+        return glossary
+
+    @field_validator("history")
+    @classmethod
+    def validate_history(cls, history):
+        for item in history:
+            if "<|plamo:" in item.source:
+                raise ValueError("History source contains reserved PFML token.")
+            if "<|plamo:" in item.translation:
+                raise ValueError("History translation contains reserved PFML token.")
+        return history
+
+
+    async def add_history(self, source: str, translation: str):
+        # 履歴の最大長はMAX_CHUNKの4倍にして、それ以上は捨てる
+        # translationが空の場合は無視
+        if translation == "":
+            return
+        self.history.append(PFMLTranslationPair(source=source, translation=translation))
+        total = 0
+        start = len(self.history)
+        for i in range(len(self.history) - 1, -1, -1):
+            total += len(self.history[i].source) + len(self.history[i].translation)
+            if total > MAX_CHUNK * 4:
+                break
+            start = i
+        self.history = self.history[start:]
+
+
+    def to_pfml3(self) -> str:
+        lines: list[str] = [
+            "<|plamo:tag|>dataset<|plamo:msg|>translation",
+        ]
+
+        if self.glossary:
+            lines.append("<|plamo:tag|>glossary")
+            for entry in self.glossary:
+                lines.append(entry.to_pfml3())
+
+        for pair in self.history:
+            lines.append(pair.to_pfml3(self.target_lang, self.source_lang))
+
+        lines.append("<|plamo:tag|>input")
+        if self.source_lang:
+            lines.extend(["<|plamo:key|>lang<|plamo:val|>", self.source_lang])
+        lines.extend(["<|plamo:msg|>", self.source_text])
+        lines.extend(["<|plamo:tag|>output<|plamo:key|>lang<|plamo:val|>", self.target_lang])
+        if self.target_lang == "ja" and self.form:
+            lines.append(f"<|plamo:key|>form<|plamo:val|>{self.form}")
+        lines.append("<|plamo:msg|>")
+
+        return "".join(lines)
+
+
 # ---------- translation ----------
 class TranslateBody(BaseModel):
     text: str
@@ -329,34 +460,33 @@ class TranslateBody(BaseModel):
     glossary: list[dict] | None = None  # [{"src":..,"dst":..}]
 
 
-def build_system(body: TranslateBody) -> str:
-    lines = ["[plamo-translate]", f"target_lang={body.target_lang}"]
+def build_prompt(body: TranslateBody) -> PFMLTranslationPrompt:
+    prompt = PFMLTranslationPrompt(target_lang = body.target_lang, source_text = "")
     if body.source_lang:
-        lines.append(f"source_lang={body.source_lang}")
+        prompt.source_lang = body.source_lang
     if body.form and body.target_lang == "ja":
-        lines.append(f"form={body.form}")
+        prompt.form = body.form
     for e in body.glossary or []:
-        lines.append(f"glossary={e['src']} => {e['dst']}")
-    return "\n".join(lines)
+        prompt.glossary.append(PFMLGlossaryItem(src = e['src'], dst = e['dst']))
+    return prompt
 
 
-async def translate_chunk(client: httpx.AsyncClient, model: str, system: str, chunk: str) -> str:
+async def translate_prompt(client: httpx.AsyncClient, model: str, prompt: PFMLTranslationPrompt) -> str:
+    PFMLTranslationPrompt.model_validate(prompt) # バリデータを動かす
     cfg = load_config()  # リクエスト毎に解決（保存後・再起動なしで次回から反映）
     payload = {
         "model": model,
-        "messages": [
-            {"role": "system", "content": system},
-            {"role": "user", "content": chunk},
-        ],
-        "stream": False,
+        "prompt": prompt.to_pfml3(),
         "temperature": 0,
-        "options": {"num_ctx": NUM_CTX, "stop": ["<|plamo:tag|>", "<|plamo:bos|>"]},
+        "max_tokens": 512, # TODO: 値検討
+        "stop": ["<|plamo:tag|>", "<|plamo:bos|>"],
+        "extra_body": {"add_special_tokens": True},
     }
-    r = await client.post(f"{cfg['ollama_url']}/v1/chat/completions", json=payload,
+    r = await client.post(f"{cfg['ollama_url']}/v1/completions", json=payload,
                           headers=ollama_headers(cfg), timeout=600)
     if r.status_code != 200:
         raise RuntimeError(f"Ollama error {r.status_code}: {r.text[:200]}")
-    return r.json()["choices"][0]["message"]["content"].strip()
+    return r.json()["choices"][0]["text"].strip()
 
 
 @app.post("/api/translate")
@@ -368,7 +498,7 @@ async def translate(body: TranslateBody):
     if not body.model:
         raise HTTPException(503, "PLaMo 3 Translate モデルが Ollama に見つかりません")
 
-    system = build_system(body)
+    prompt = build_prompt(body)
     chunks = split_chunks(text)
 
     async def stream():
@@ -377,7 +507,9 @@ async def translate(body: TranslateBody):
             yield json.dumps({"ev": "start", "chunks": len(chunks), "texts": chunks}, ensure_ascii=False) + "\n"
             for i, ch in enumerate(chunks):
                 try:
-                    out = await translate_chunk(client, body.model, system, ch)
+                    prompt.source_text = ch
+                    out = await translate_prompt(client, body.model, prompt)
+                    await prompt.add_history(ch, out)
                 except Exception as e:  # noqa: BLE001
                     yield json.dumps({"ev": "error", "i": i, "msg": str(e)[:300]}, ensure_ascii=False) + "\n"
                     return
@@ -419,7 +551,9 @@ async def shim_chat(job: str, request: Request):
             user = user.split(mk, 1)[1].strip()
             break
     async with httpx.AsyncClient() as client:
-        out = await translate_chunk(client, ctx["model"], ctx["system"], user)
+        ctx["prompt"].source_text = user
+        out = await translate_prompt(client, ctx["model"], ctx["prompt"])
+        await ctx["prompt"].add_history(user, out)
     ctx["count"] = ctx.get("count", 0) + 1  # 進捗可視化用: 翻訳成功セグメント数
     return {"id": "chatcmpl-shim", "object": "chat.completion", "created": 0,
             "model": ctx["model"],
@@ -436,7 +570,7 @@ async def translate_pdf(data: bytes, body: "TranslateBody", glossary_csv: str | 
     消えた shim を叩き続けて 404 リトライストームを起こす。
     """
     job = uuid.uuid4().hex
-    SHIM_JOBS[job] = {"system": build_system(body), "model": body.model, "count": 0}
+    SHIM_JOBS[job] = {"prompt": build_prompt(body), "model": body.model, "count": 0}
     work = OUT_DIR / job
     work.mkdir(parents=True, exist_ok=True)
     proc = None
@@ -557,7 +691,7 @@ async def translate_file(
     body.model = await resolve_model(body.model)
     if not body.model:
         raise HTTPException(503, "PLaMo 3 Translate モデルが Ollama に見つかりません")
-    system = build_system(body)
+    prompt = build_prompt(body)
     out_name = re.sub(r"\.[^.]+$", "", name) + "_訳" + ext
     token = f"{uuid.uuid4().hex}{ext}"
 
@@ -565,8 +699,17 @@ async def translate_file(
         yield json.dumps({"ev": "start", "segments": len(segs)}, ensure_ascii=False) + "\n"
         try:
             async with httpx.AsyncClient() as client:
+                async def translate_and_add_history(ch):
+                    try:
+                        prompt.source_text = ch
+                        out = await translate_prompt(client, body.model, prompt)
+                        await prompt.add_history(ch, out)
+                        return out
+                    except Exception as e:
+                        print(str(e)) # 翻訳エラー時は仕様上エラーが返せないので標準出力に出しておく
+                        return None
                 async for done, total, pairs in doctrans.translate_all(
-                    segs, lambda t: translate_chunk(client, body.model, system, t)
+                    segs, translate_and_add_history
                 ):
                     yield json.dumps({"ev": "batch", "i": done, "of": total}, ensure_ascii=False) + "\n"
                     if pairs:

@@ -57,22 +57,22 @@ def test_split_hard_cut_for_single_huge_sentence():
     assert "".join(chunks) == text
 
 
-# ---------- build_system ----------
-def test_build_system_basic():
-    b = main.TranslateBody(text="_", target_lang="en")
-    assert main.build_system(b) == "[plamo-translate]\ntarget_lang=en"
+# ---------- build_prompt ----------
+def test_build_prompt_basic():
+    b = main.TranslateBody(text="_", target_lang="ja", source_lang="en")
+    assert main.build_prompt(b).to_pfml3() == "<|plamo:tag|>dataset<|plamo:msg|>translation<|plamo:tag|>input<|plamo:key|>lang<|plamo:val|>en<|plamo:msg|><|plamo:tag|>output<|plamo:key|>lang<|plamo:val|>ja<|plamo:msg|>"
 
 
 def test_build_system_source_and_glossary():
     b = main.TranslateBody(text="_", target_lang="ja", source_lang="en",
                            glossary=[{"src": "invoice", "dst": "請求書"}])
-    sys_txt = main.build_system(b)
-    assert "source_lang=en" in sys_txt
-    assert "glossary=invoice => 請求書" in sys_txt
+    prompt_txt = main.build_prompt(b).to_pfml3()
+    assert "<|plamo:tag|>input<|plamo:key|>lang<|plamo:val|>en" in prompt_txt
+    assert "<|plamo:index|>invoice<|plamo:item|>請求書" in prompt_txt
 
 
 def test_build_system_form_only_for_ja_target():
     b = main.TranslateBody(text="_", target_lang="en", form="polite")
-    assert "form=" not in main.build_system(b)
+    assert "<|plamo:key|>form" not in main.build_prompt(b).to_pfml3()
     b2 = main.TranslateBody(text="_", target_lang="ja", form="polite")
-    assert "form=polite" in main.build_system(b2)
+    assert "<|plamo:key|>form<|plamo:val|>polite" in main.build_prompt(b2).to_pfml3()
