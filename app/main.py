@@ -409,7 +409,7 @@ class PFMLTranslationPrompt(BaseModel):
         return history
 
 
-    async def add_history(self, source: str, translation: str):
+    def add_history(self, source: str, translation: str):
         # 履歴の最大長はMAX_CHUNKの4倍にして、それ以上は捨てる
         # translationが空の場合は無視
         if translation == "":
@@ -509,7 +509,7 @@ async def translate(body: TranslateBody):
                 try:
                     prompt.source_text = ch
                     out = await translate_prompt(client, body.model, prompt)
-                    await prompt.add_history(ch, out)
+                    prompt.add_history(ch, out)
                 except Exception as e:  # noqa: BLE001
                     yield json.dumps({"ev": "error", "i": i, "msg": str(e)[:300]}, ensure_ascii=False) + "\n"
                     return
@@ -553,7 +553,7 @@ async def shim_chat(job: str, request: Request):
     async with httpx.AsyncClient() as client:
         ctx["prompt"].source_text = user
         out = await translate_prompt(client, ctx["model"], ctx["prompt"])
-        await ctx["prompt"].add_history(user, out)
+        ctx["prompt"].add_history(user, out)
     ctx["count"] = ctx.get("count", 0) + 1  # 進捗可視化用: 翻訳成功セグメント数
     return {"id": "chatcmpl-shim", "object": "chat.completion", "created": 0,
             "model": ctx["model"],
@@ -703,7 +703,7 @@ async def translate_file(
                     try:
                         prompt.source_text = ch
                         out = await translate_prompt(client, body.model, prompt)
-                        await prompt.add_history(ch, out)
+                        prompt.add_history(ch, out)
                         return out
                     except Exception as e:
                         print(str(e)) # 翻訳エラー時は仕様上エラーが返せないので標準出力に出しておく
