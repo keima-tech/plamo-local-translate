@@ -1,5 +1,6 @@
 """PLaMo Translate — プライベート翻訳サービス (PLaMo 3 Translate + Ollama)"""
 import asyncio
+import ipaddress
 import json
 import os
 import re
@@ -15,6 +16,8 @@ from pydantic import BaseModel
 import doctrans
 
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://127.0.0.1:11434")  # 既定値。config.json があればそれが優先
+BIND_ADDR = os.environ.get("BIND_ADDR", "127.0.0.1")
+BIND_PORT = os.environ.get("PORT", "9130")
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
 GLOSSARY_FILE = DATA_DIR / "glossaries.json"
 CONFIG_FILE = DATA_DIR / "config.json"
@@ -428,6 +431,22 @@ async def shim_chat(job: str, request: Request):
             "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}}
 
 
+def self_host(bind_host: str) -> str:
+    """
+    bindするIPアドレスから、自己接続用IPアドレスを返す。
+    """
+    ip = ipaddress.ip_address(bind_host)
+
+    if isinstance(ip, ipaddress.IPv4Address):
+        if ip.is_unspecified:
+            return "127.0.0.1"
+
+    else:  # IPv6Address
+        if ip.is_unspecified:
+            return "::1"
+
+    return str(ip)
+
 async def translate_pdf(data: bytes, body: "TranslateBody", glossary_csv: str | None):
     """BabelDOC をサブプロセスで実行。進歩 dict を yield して最後に PDF bytes を返す。
 
@@ -441,6 +460,7 @@ async def translate_pdf(data: bytes, body: "TranslateBody", glossary_csv: str | 
     work.mkdir(parents=True, exist_ok=True)
     proc = None
     timeout = int(os.environ.get("PDF_TIMEOUT_SECS", "1800"))  # デフォルト 30 分
+    listen_ip = self_host(ipaddress.ip_address(BIND_ADDR))
     try:
         (work / "in.pdf").write_bytes(data)
         total_pages = await _pdf_pages(work / "in.pdf")
@@ -448,7 +468,7 @@ async def translate_pdf(data: bytes, body: "TranslateBody", glossary_csv: str | 
         lang_in = _LANG_NAME.get(body.source_lang or "", body.source_lang or "auto")
         lang_out = _LANG_NAME.get(body.target_lang, body.target_lang)
         cmd = ["babeldoc", "--openai",
-               "--openai-base-url", f"http://127.0.0.1:{os.environ.get('PORT','9130')}/internal/shim/{job}/v1",
+               "--openai-base-url", f"http://{listen_ip}:{BIND_PORT}/internal/shim/{job}/v1",
                "--openai-model", "plamo-shim", "-k", "shim",
                "--lang-in", lang_in, "--lang-out", lang_out,
                "--files", str(work / "in.pdf"), "--output", str(work),
@@ -838,4 +858,15 @@ async def index():
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run(app, host="127.0.0.1", port=int(os.environ.get("PORT", "9130")))
+    try:
+        ip = ipaddress.ip_address(BIND_ADDR)
+    except ValueError:
+        print("Bad bind ip address!", file=sys.stderr)
+        sys.exit(1)
+    try:
+        port = int(BIND_PORT)
+    except ValueError:
+        print("Bad listen port!", file=sys.stderr)
+        sys.exit(1)
+
+    uvicorn.run(app, host=str(ip), port=port)
